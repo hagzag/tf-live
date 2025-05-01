@@ -1,0 +1,302 @@
+name: Terragrunt PR Plan
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '**/*.hcl'
+      - '**/*.tf'
+      - '**/*.tfvars'
+  push:
+    branches: [main]
+    paths:
+      - '**/*.hcl'
+      - '**/*.tf'
+      - '**/*.tfvars'
+  workflow_dispatch:
+    inputs:
+      force_run_all:
+        description: 'Ignore change detection — plan all environments'
+        type: boolean
+        default: false
+      target_account:
+        description: 'Scope to a single account'
+        type: choice
+        options: ['', dev, prod, mgmt]
+      target_environment:
+        description: 'Scope to a single environment'
+        type: choice
+        options: ['', dev, global, playground, prod]
+
+env:
+  terragrunt_version: "0.77.20"
+  terraform_version: "1.11.0"
+  aws_role_session_name: 'GitHubActions-${{ github.actor }}-${{ github.run_id }}'
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  detect-changes:
+    name: Detect changed environments
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      has_changes: ${{ steps.matrix.outputs.has_changes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get changed files
+        id: changed
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            git diff --name-only ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} \
+              | grep -E '\.(hcl|tf|tfvars)$' > relevant.txt || true
+          else
+            git diff --name-only HEAD~1..HEAD \
+              | grep -E '\.(hcl|tf|tfvars)$' > relevant.txt || true
+          fi
+          echo "Relevant changes:"; cat relevant.txt || true
+
+      - name: Generate matrix
+        id: matrix
+        run: |
+          declare -A seen
+          items=()
+
+          add() {
+            local path="$1" type="$2" module="${3:-}"
+            [[ -d "$path" && -f "$path/env.hcl" ]] || return
+            [[ -n "${seen[$path]:-}" ]] && return
+            seen[$path]=1
+            IFS='/' read -r account region env <<< "$path"
+            [[ -z "$account" || -z "$region" || -z "$env" ]] && return
+            items+=("{\"env\":\"$path\",\"env_dir\":\"$path\",\"account\":\"$account\",\"region\":\"$region\",\"environment\":\"$env\",\"change_type\":\"$type\",\"module\":\"$module\"}")
+            echo "Added: $path ($type)"
+          }
+
+          FORCE="${{ github.event.inputs.force_run_all || 'false' }}"
+          ACCT="${{ github.event.inputs.target_account || '' }}"
+          ENV="${{ github.event.inputs.target_environment || '' }}"
+
+          if [[ "$FORCE" == "true" ]]; then
+            for f in */*/*/env.hcl; do add "$(dirname $f)" force; done
+          elif [[ -n "$ACCT" || -n "$ENV" ]]; then
+            for f in */*/*/env.hcl; do
+              p=$(dirname $f); IFS='/' read -r a r e <<< "$p"
+              [[ (-z "$ACCT" || "$a" == "$ACCT") && (-z "$ENV" || "$e" == "$ENV") ]] && add "$p" manual
+            done
+          else
+            [[ ! -s relevant.txt ]] && echo "matrix=[]" >> $GITHUB_OUTPUT && echo "has_changes=false" >> $GITHUB_OUTPUT && exit 0
+            while IFS= read -r file; do
+              # project level
+              [[ "$file" =~ ^(root|proj)\.hcl$ ]]           && for f in */*/*/env.hcl; do add "$(dirname $f)" project; done && break
+              # account level
+              [[ "$file" =~ ^([^/]+)/account\.hcl$ ]]       && { a="${BASH_REMATCH[1]}"; for f in $a/*/*/env.hcl; do add "$(dirname $f)" account; done; continue; }
+              # region level
+              [[ "$file" =~ ^([^/]+)/([^/]+)/region\.hcl$ ]] && { a="${BASH_REMATCH[1]}"; r="${BASH_REMATCH[2]}"; for f in $a/$r/*/env.hcl; do add "$(dirname $f)" region; done; continue; }
+              # env level
+              [[ "$file" =~ ^([^/]+)/([^/]+)/([^/]+)/env\.hcl$ ]] && { add "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}" env; continue; }
+              # module level
+              [[ "$file" =~ ^([^/]+)/([^/]+)/([^/]+)/([^/]+)/ ]] && { add "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}" module "${BASH_REMATCH[4]}"; continue; }
+            done < relevant.txt
+          fi
+
+          if [[ ${#items[@]} -eq 0 ]]; then
+            echo "matrix=[]" >> $GITHUB_OUTPUT
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          else
+            json="[$(IFS=,; echo "${items[*]}")]"
+            echo "matrix=$(echo "$json" | jq -c '.')" >> $GITHUB_OUTPUT
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "Matrix (${#items[@]} envs):"; echo "$json" | jq '.'
+          fi
+
+          # Fail if relevant changes exist but matrix is empty — silent failures are worse than loud ones
+          if [[ -s relevant.txt && ${#items[@]} -eq 0 ]]; then
+            echo "❌ Relevant HCL changes detected but no environments matched — check path structure"
+            exit 1
+          fi
+
+  terragrunt-plan:
+    name: Plan ${{ matrix.env }}
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    strategy:
+      fail-fast: false   # see all failures, not just the first
+      matrix:
+        include: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+    environment:
+      name: ${{ matrix.account }}-${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Git authentication
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "git::https://github.com/"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Setup Terragrunt
+        run: |
+          curl -Lo terragrunt https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.terragrunt_version }}/terragrunt_linux_amd64
+          chmod +x terragrunt && sudo mv terragrunt /usr/local/bin/
+          terragrunt --version
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # WIRE: use GitHub environment secrets for per-account role ARNs.
+          # Option 1 (recommended): name environments {account}-{environment}, put AWS_ROLE_ARN in each.
+          # Option 2: arn:aws:iam::${{ secrets[format('AWS_ACCOUNT_ID_{0}', upper(matrix.account))] }}:role/TerraformAutomationRole
+          # Option 3: hardcoded map in the expression below (avoid for >2 accounts)
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: ${{ env.aws_role_session_name }}
+          aws-region: ${{ matrix.region }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Resolve run directory
+        id: run
+        run: |
+          BASE="${{ matrix.env_dir }}"
+          if [[ "${{ matrix.change_type }}" == "module" && -n "${{ matrix.module }}" && -f "$BASE/${{ matrix.module }}/terragrunt.hcl" ]]; then
+            echo "dir=$BASE/${{ matrix.module }}" >> $GITHUB_OUTPUT
+            echo "mode=module" >> $GITHUB_OUTPUT
+          else
+            echo "dir=$BASE" >> $GITHUB_OUTPUT
+            echo "mode=environment" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Terragrunt init
+        working-directory: ${{ steps.run.outputs.dir }}
+        run: |
+          export TF_PLUGIN_CACHE_DIR="$HOME/.terraform.d/plugin-cache"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          if [[ "${{ steps.run.outputs.mode }}" == "module" ]]; then
+            terragrunt init --non-interactive
+          else
+            terragrunt run --all init --non-interactive
+          fi
+
+      - name: Terragrunt plan
+        id: plan
+        working-directory: ${{ steps.run.outputs.dir }}
+        run: |
+          set +e
+          if [[ "${{ steps.run.outputs.mode }}" == "module" ]]; then
+            terragrunt plan --non-interactive -detailed-exitcode 2>&1 | tee plan.out
+          else
+            terragrunt run --all plan --non-interactive -detailed-exitcode 2>&1 | tee plan.out
+          fi
+          CODE=${PIPESTATUS[0]}
+          [[ $CODE -eq 2 ]] && echo "changed=true"  >> $GITHUB_OUTPUT && exit 0
+          [[ $CODE -eq 0 ]] && echo "changed=false" >> $GITHUB_OUTPUT && exit 0
+          exit $CODE
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let output = '';
+            try { output = fs.readFileSync('${{ steps.run.outputs.dir }}/plan.out', 'utf8').slice(0, 60000); } catch(e) {}
+            const env = '${{ matrix.env }}';
+            const body = `### Plan: \`${env}\`\n\n<details><summary>Output</summary>\n\n\`\`\`\n${output}\n\`\`\`\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number });
+            const existing = comments.find(c => c.body.includes(`Plan: \`${env}\``));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body });
+            }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plan-${{ matrix.account }}-${{ matrix.region }}-${{ matrix.environment }}
+          path: ${{ steps.run.outputs.dir }}/plan.out
+          retention-days: 30
+
+  terragrunt-apply:
+    name: Apply ${{ matrix.env }}
+    runs-on: ubuntu-latest
+    needs: [detect-changes, terragrunt-plan]
+    if: |
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.detect-changes.outputs.has_changes == 'true' &&
+      !failure() && !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+    environment:
+      name: ${{ matrix.account }}-${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Git authentication
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "git::https://github.com/"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Setup Terragrunt
+        run: |
+          curl -Lo terragrunt https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.terragrunt_version }}/terragrunt_linux_amd64
+          chmod +x terragrunt && sudo mv terragrunt /usr/local/bin/
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: ${{ env.aws_role_session_name }}
+          aws-region: ${{ matrix.region }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Resolve run directory
+        id: run
+        run: |
+          BASE="${{ matrix.env_dir }}"
+          if [[ "${{ matrix.change_type }}" == "module" && -n "${{ matrix.module }}" && -f "$BASE/${{ matrix.module }}/terragrunt.hcl" ]]; then
+            echo "dir=$BASE/${{ matrix.module }}" >> $GITHUB_OUTPUT && echo "mode=module" >> $GITHUB_OUTPUT
+          else
+            echo "dir=$BASE" >> $GITHUB_OUTPUT && echo "mode=environment" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Terragrunt init
+        working-directory: ${{ steps.run.outputs.dir }}
+        run: |
+          export TF_PLUGIN_CACHE_DIR="$HOME/.terraform.d/plugin-cache"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          if [[ "${{ steps.run.outputs.mode }}" == "module" ]]; then
+            terragrunt init --non-interactive
+          else
+            terragrunt run --all init --non-interactive
+          fi
+
+      - name: Terragrunt apply
+        working-directory: ${{ steps.run.outputs.dir }}
+        run: |
+          if [[ "${{ steps.run.outputs.mode }}" == "module" ]]; then
+            terragrunt apply --non-interactive -auto-approve
+          else
+            terragrunt run --all apply --non-interactive -auto-approve
+          fi

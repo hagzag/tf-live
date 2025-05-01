@@ -1,0 +1,219 @@
+name: Terragrunt Manual Execution
+
+on:
+  workflow_dispatch:
+    inputs:
+      account:
+        description: 'Account to deploy to'
+        required: true
+        type: choice
+        default: 'dev'
+        options:
+          - dev
+          - prod
+          - mgmt
+      aws_region:
+        description: 'Region to deploy to'
+        required: true
+        type: choice
+        default: 'eu-west-1'
+        options:
+          - eu-west-1
+          - us-east-1
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        default: 'dev'
+        options:
+          - dev
+          - global
+          - playground
+          - prod
+      module:
+        description: 'Module to deploy (optional) — must contain a terragrunt.hcl'
+        required: false
+        type: string
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        default: 'plan'
+        options:
+          - plan
+          - apply
+
+env:
+  terragrunt_version: "0.77.20"
+  terraform_version: "1.11.0"
+  aws_role_session_name: 'GitHubActions-${{ github.actor }}-${{ github.run_id }}'
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  debug-inputs:
+    name: Debug Workflow Inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Display workflow inputs
+        run: |
+          echo "Account:     ${{ github.event.inputs.account }}"
+          echo "Region:      ${{ github.event.inputs.aws_region }}"
+          echo "Environment: ${{ github.event.inputs.environment }}"
+          echo "Module:      ${{ github.event.inputs.module || '(all)' }}"
+          echo "Action:      ${{ github.event.inputs.action }}"
+          if [[ -n "${{ github.event.inputs.module }}" ]]; then
+            echo "Target: ${{ github.event.inputs.account }}/${{ github.event.inputs.aws_region }}/${{ github.event.inputs.environment }}/${{ github.event.inputs.module }}"
+          else
+            echo "Target: ${{ github.event.inputs.account }}/${{ github.event.inputs.aws_region }}/${{ github.event.inputs.environment }}"
+          fi
+
+  terragrunt-plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    needs: debug-inputs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Git authentication
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "git::https://github.com/"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Setup Terragrunt
+        run: |
+          curl -Lo terragrunt https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.terragrunt_version }}/terragrunt_linux_amd64
+          chmod +x terragrunt && sudo mv terragrunt /usr/local/bin/
+          terragrunt --version
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # WIRE: use GitHub environment secrets for per-account role ARNs
+          # See README for the three role ARN strategies
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: ${{ env.aws_role_session_name }}
+          aws-region: ${{ github.event.inputs.aws_region }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Resolve target path
+        id: target
+        run: |
+          if [[ -n "${{ github.event.inputs.module }}" ]]; then
+            TARGET="${{ github.event.inputs.account }}/${{ github.event.inputs.aws_region }}/${{ github.event.inputs.environment }}/${{ github.event.inputs.module }}"
+          else
+            TARGET="${{ github.event.inputs.account }}/${{ github.event.inputs.aws_region }}/${{ github.event.inputs.environment }}"
+          fi
+          if [[ ! -d "$TARGET" ]]; then
+            echo "❌ Target path not found: $TARGET"
+            find . -name "terragrunt.hcl" | sed 's|/terragrunt.hcl||;s|^\./||' | sort
+            exit 1
+          fi
+          echo "path=$TARGET" >> $GITHUB_OUTPUT
+          echo "✅ Target: $TARGET"
+
+      - name: Terragrunt init
+        working-directory: ${{ steps.target.outputs.path }}
+        run: |
+          if [[ -n "${{ github.event.inputs.module }}" ]]; then
+            terragrunt init --non-interactive
+          else
+            terragrunt run --all init --non-interactive
+          fi
+
+      - name: Terragrunt plan
+        id: plan
+        working-directory: ${{ steps.target.outputs.path }}
+        run: |
+          set +e
+          if [[ -n "${{ github.event.inputs.module }}" ]]; then
+            terragrunt plan --non-interactive -detailed-exitcode -out=tfplan 2>&1 | tee plan.out
+          else
+            terragrunt run --all plan --non-interactive -detailed-exitcode 2>&1 | tee plan.out
+          fi
+          CODE=${PIPESTATUS[0]}
+          [[ $CODE -eq 2 ]] && echo "changed=true"  >> $GITHUB_OUTPUT && exit 0
+          [[ $CODE -eq 0 ]] && echo "changed=false" >> $GITHUB_OUTPUT && exit 0
+          exit $CODE
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plan-${{ github.event.inputs.account }}-${{ github.event.inputs.environment }}
+          path: ${{ steps.target.outputs.path }}/plan.out
+          retention-days: 30
+
+  terragrunt-apply:
+    name: Apply
+    runs-on: ubuntu-latest
+    needs: terragrunt-plan
+    if: |
+      github.event.inputs.action == 'apply' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    environment:
+      name: ${{ github.event.inputs.account }}-${{ github.event.inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Git authentication
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${{ secrets.GH_TOKEN }}@github.com/".insteadOf "git::https://github.com/"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Setup Terragrunt
+        run: |
+          curl -Lo terragrunt https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.terragrunt_version }}/terragrunt_linux_amd64
+          chmod +x terragrunt && sudo mv terragrunt /usr/local/bin/
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: ${{ env.aws_role_session_name }}
+          aws-region: ${{ github.event.inputs.aws_region }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Resolve target path
+        id: target
+        run: |
+          if [[ -n "${{ github.event.inputs.module }}" ]]; then
+            TARGET="${{ github.event.inputs.account }}/${{ github.event.inputs.aws_region }}/${{ github.event.inputs.environment }}/${{ github.event.inputs.module }}"
+          else
+            TARGET="${{ github.event.inputs.account }}/${{ github.event.inputs.aws_region }}/${{ github.event.inputs.environment }}"
+          fi
+          [[ ! -d "$TARGET" ]] && echo "❌ $TARGET not found" && exit 1
+          echo "path=$TARGET" >> $GITHUB_OUTPUT
+
+      - name: Terragrunt init
+        working-directory: ${{ steps.target.outputs.path }}
+        run: |
+          if [[ -n "${{ github.event.inputs.module }}" ]]; then
+            terragrunt init --non-interactive
+          else
+            terragrunt run --all init --non-interactive
+          fi
+
+      - name: Terragrunt apply
+        working-directory: ${{ steps.target.outputs.path }}
+        run: |
+          if [[ -n "${{ github.event.inputs.module }}" ]]; then
+            terragrunt apply --non-interactive -auto-approve
+          else
+            terragrunt run --all apply --non-interactive -auto-approve
+          fi
